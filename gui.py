@@ -1,6 +1,6 @@
+import io
 import os
 import re
-import subprocess
 import sys
 import threading
 import tkinter as tk
@@ -8,22 +8,54 @@ from datetime import datetime
 from tkinter import messagebox, scrolledtext, ttk
 
 
+def resource_path(relative_path):
+  """获取打包后或源码目录下的资源路径"""
+  base = getattr(sys, "_MEIPASS", os.path.abspath("."))
+  return os.path.join(base, relative_path)
+
+
+def app_dir():
+  """获取 exe 所在目录（或项目根目录），用于读写 config 和 data"""
+  if getattr(sys, "frozen", False):
+    return os.path.dirname(sys.executable)
+  return os.path.abspath(".")
+
+
+class TextRedirector(io.TextIOBase):
+
+  def __init__(self, callback):
+    self.callback = callback
+
+  def write(self, s):
+    if s:
+      self.callback(s)
+    return len(s)
+
+  def flush(self):
+    pass
+
+
 class ClassinDownloaderGUI:
 
   def __init__(self, root):
     self.root = root
-    self.root.title("ClassIn 课程视频批量下载器")
-    self.root.geometry("700x600")
+    self.root.title("ClassIn 课程视频批量下载器（独立版）")
+    self.root.geometry("720x600")
     self.root.resizable(False, False)
 
-    self.process = None
-    self.config_path = os.path.join("config", "config.py")
+    self.work_dir = app_dir()
+    os.chdir(self.work_dir)
+    if self.work_dir not in sys.path:
+      sys.path.insert(0, self.work_dir)
+
+    self.config_path = os.path.join(self.work_dir, "config", "config.py")
+    self.running = False
 
     self._build_ui()
+    self._ensure_config_exists()
     self._load_config()
 
   def _build_ui(self):
-    # 1. 账号配置区
     frame_auth = ttk.LabelFrame(self.root, text="ClassIn 账号配置", padding=10)
     frame_auth.pack(fill="x", padx=15, pady=8)
 
@@ -47,48 +79,30 @@ class ClassinDownloaderGUI:
         frame_auth, text="保存账号配置", command=self._save_config
     ).grid(row=0, column=5, padx=8)
 
-    # 2. 模式选择
     frame_mode = ttk.LabelFrame(self.root, text="下载模式", padding=10)
     frame_mode.pack(fill="x", padx=15, pady=5)
 
     self.mode_var = tk.StringVar(value="range")
-    ttk.Radiobutton(
-        frame_mode,
-        text="单日课程",
-        variable=self.mode_var,
-        value="date",
-        command=self._toggle_inputs,
-    ).grid(row=0, column=0, padx=10)
-    ttk.Radiobutton(
-        frame_mode,
-        text="多日范围",
-        variable=self.mode_var,
-        value="range",
-        command=self._toggle_inputs,
-    ).grid(row=0, column=1, padx=10)
-    ttk.Radiobutton(
-        frame_mode,
-        text="断点续传 (--resume)",
-        variable=self.mode_var,
-        value="resume",
-        command=self._toggle_inputs,
-    ).grid(row=0, column=2, padx=10)
-    ttk.Radiobutton(
-        frame_mode,
-        text="查看状态 (--status)",
-        variable=self.mode_var,
-        value="status",
-        command=self._toggle_inputs,
-    ).grid(row=0, column=3, padx=10)
+    for col, (text, val) in enumerate([
+        ("单日课程", "date"),
+        ("多日范围", "range"),
+        ("断点续传 (--resume)", "resume"),
+        ("查看状态 (--status)", "status"),
+    ]):
+      ttk.Radiobutton(
+          frame_mode,
+          text=text,
+          variable=self.mode_var,
+          value=val,
+          command=self._toggle_inputs,
+      ).grid(row=0, column=col, padx=10)
 
-    # 3. 日期参数
     frame_date = ttk.LabelFrame(
         self.root, text="日期设置 (格式: YYYY-MM-DD)", padding=10
     )
     frame_date.pack(fill="x", padx=15, pady=5)
 
     today = datetime.now().strftime("%Y-%m-%d")
-
     ttk.Label(frame_date, text="开始 / 单日日期:").grid(
         row=0, column=0, sticky="w", padx=5
     )
@@ -103,7 +117,6 @@ class ClassinDownloaderGUI:
     self.end_entry.insert(0, today)
     self.end_entry.grid(row=0, column=3, padx=5)
 
-    # 4. 操作按钮
     frame_btn = ttk.Frame(self.root, padding=5)
     frame_btn.pack(fill="x", padx=15, pady=5)
 
@@ -112,11 +125,6 @@ class ClassinDownloaderGUI:
     )
     self.start_btn.pack(side="left", padx=5)
 
-    self.stop_btn = ttk.Button(
-        frame_btn, text="停止任务", command=self.stop_task, state="disabled"
-    )
-    self.stop_btn.pack(side="left", padx=5)
-
     ttk.Button(
         frame_btn, text="打开配置文件夹", command=self.open_config_dir
     ).pack(side="right", padx=5)
@@ -124,7 +132,6 @@ class ClassinDownloaderGUI:
         side="right", padx=5
     )
 
-    # 5. 运行日志
     frame_log = ttk.LabelFrame(self.root, text="运行日志", padding=10)
     frame_log.pack(fill="both", expand=True, padx=15, pady=8)
 
@@ -136,63 +143,57 @@ class ClassinDownloaderGUI:
   def _toggle_pwd(self):
     self.pwd_entry.config(show="" if self.show_pwd_var.get() else "*")
 
-  def _load_config(self):
-    """尝试从 config/config.py 读取已保存的账号密码"""
+  def _ensure_config_exists(self):
+    os.makedirs(os.path.dirname(self.config_path), exist_ok=True)
     if not os.path.exists(self.config_path):
-      self.log(f">>> 未找到 {self.config_path}，请先填写并保存账号配置。")
-      return
+      with open(self.config_path, "w", encoding="utf-8") as f:
+        f.write('CLASSIN_USERNAME = ""\nCLASSIN_PASSWORD = ""\n')
+      self.log(">>> 已自动创建空白 config/config.py")
+
+  def _load_config(self):
     try:
       with open(self.config_path, "r", encoding="utf-8") as f:
         content = f.read()
-      user_match = re.search(
-          r'CLASSIN_USERNAME\s*=\s*["\'](.*?)["\']', content
-      )
-      pwd_match = re.search(
-          r'CLASSIN_PASSWORD\s*=\s*["\'](.*?)["\']', content
-      )
-      if user_match:
-        self.user_entry.insert(0, user_match.group(1))
-      if pwd_match:
-        self.pwd_entry.insert(0, pwd_match.group(1))
-      self.log(">>> 已自动加载本地账号配置。")
+      u = re.search(r'CLASSIN_USERNAME\s*=\s*["\'](.*?)["\']', content)
+      p = re.search(r'CLASSIN_PASSWORD\s*=\s*["\'](.*?)["\']', content)
+      if u:
+        self.user_entry.delete(0, tk.END)
+        self.user_entry.insert(0, u.group(1))
+      if p:
+        self.pwd_entry.delete(0, tk.END)
+        self.pwd_entry.insert(0, p.group(1))
     except Exception as e:
       self.log(f">>> 读取配置失败: {e}")
 
   def _save_config(self):
-    """将账号密码写回 config/config.py"""
     username = self.user_entry.get().strip()
     password = self.pwd_entry.get().strip()
     if not username or not password:
       messagebox.showwarning("提示", "账号和密码不能为空！")
       return
-
-    if not os.path.exists(self.config_path):
-      messagebox.showerror(
-          "错误",
-          f"找不到 {self.config_path}，请确保本程序放在项目根目录下！",
-      )
-      return
-
     try:
       with open(self.config_path, "r", encoding="utf-8") as f:
         content = f.read()
+      if "CLASSIN_USERNAME" in content:
+        content = re.sub(
+            r'CLASSIN_USERNAME\s*=\s*["\'].*?["\']',
+            f'CLASSIN_USERNAME = "{username}"',
+            content,
+        )
+      else:
+        content += f'\nCLASSIN_USERNAME = "{username}"\n'
 
-      # 替换已有的 CLASSIN_USERNAME 和 CLASSIN_PASSWORD
-      new_content = re.sub(
-          r'CLASSIN_USERNAME\s*=\s*["\'].*?["\']',
-          f'CLASSIN_USERNAME = "{username}"',
-          content,
-      )
-      new_content = re.sub(
-          r'CLASSIN_PASSWORD\s*=\s*["\'].*?["\']',
-          f'CLASSIN_PASSWORD = "{password}"',
-          new_content,
-      )
+      if "CLASSIN_PASSWORD" in content:
+        content = re.sub(
+            r'CLASSIN_PASSWORD\s*=\s*["\'].*?["\']',
+            f'CLASSIN_PASSWORD = "{password}"',
+            content,
+        )
+      else:
+        content += f'CLASSIN_PASSWORD = "{password}"\n'
 
       with open(self.config_path, "w", encoding="utf-8") as f:
-        f.write(new_content)
-
-      self.log(">>> 账号密码已成功保存至 config/config.py")
+        f.write(content)
       messagebox.showinfo("成功", "账号配置已保存！")
     except Exception as e:
       messagebox.showerror("错误", f"保存失败: {e}")
@@ -209,85 +210,95 @@ class ClassinDownloaderGUI:
       self.start_entry.config(state="disabled")
       self.end_entry.config(state="disabled")
 
+  def append_log(self, text):
+    def _do():
+      self.log_text.config(state="normal")
+      self.log_text.insert(tk.END, text)
+      self.log_text.see(tk.END)
+      self.log_text.config(state="disabled")
+
+    self.root.after(0, _do)
+
   def log(self, message):
-    self.log_text.config(state="normal")
-    self.log_text.insert(tk.END, message + "\n")
-    self.log_text.see(tk.END)
-    self.log_text.config(state="disabled")
+    self.append_log(message + "\n")
 
   def open_config_dir(self):
-    path = os.path.abspath("config")
+    path = os.path.join(self.work_dir, "config")
     os.makedirs(path, exist_ok=True)
     os.startfile(path)
 
   def open_video_dir(self):
-    path = os.path.abspath(os.path.join("data", "videos"))
+    path = os.path.join(self.work_dir, "data", "videos")
     os.makedirs(path, exist_ok=True)
     os.startfile(path)
 
   def start_task(self):
-    mode = self.mode_var.get()
-    # 打包成 exe 后 sys.executable 会指向 exe 本身，这里优先调用系统 python 执行 main.py
-    python_exec = "python" if getattr(sys, "frozen", False) else sys.executable
-    cmd = [python_exec, "main.py"]
+    if self.running:
+      return
 
+    args = ["main.py"]
+    mode = self.mode_var.get()
     if mode == "date":
       d = self.start_entry.get().strip()
       if not d:
         messagebox.showwarning("提示", "请输入日期")
         return
-      cmd.extend(["--date", d])
+      args.extend(["--date", d])
     elif mode == "range":
       s = self.start_entry.get().strip()
       e = self.end_entry.get().strip()
       if not s or not e:
         messagebox.showwarning("提示", "请输入开始和结束日期")
         return
-      cmd.extend(["--start", s, "--end", e])
+      args.extend(["--start", s, "--end", e])
     elif mode == "resume":
-      cmd.append("--resume")
+      args.append("--resume")
     elif mode == "status":
-      cmd.append("--status")
+      args.append("--status")
 
-    self.log(f">>> 执行命令: {' '.join(cmd)}")
+    self.running = True
     self.start_btn.config(state="disabled")
-    self.stop_btn.config(state="normal")
+    self.log(f">>> 内置执行参数: {' '.join(args)}")
 
-    threading.Thread(target=self._run_process, args=(cmd,), daemon=True).start()
+    threading.Thread(
+        target=self._run_builtin_main, args=(args,), daemon=True
+    ).start()
 
-  def _run_process(self, cmd):
+  def _run_builtin_main(self, args):
+    old_argv = sys.argv
+    old_stdout = sys.stdout
+    old_stderr = sys.stderr
+    redirector = TextRedirector(self.append_log)
+
     try:
-      creationflags = (
-          subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-      )
-      self.process = subprocess.Popen(
-          cmd,
-          stdout=subprocess.PIPE,
-          stderr=subprocess.STDOUT,
-          text=True,
-          encoding="utf-8",
-          errors="replace",
-          creationflags=creationflags,
-      )
-      for line in self.process.stdout:
-        self.root.after(0, self.log, line.rstrip())
-      self.process.wait()
-      self.root.after(
-          0, self.log, f">>> 任务结束 (退出码: {self.process.returncode})\n"
-      )
+      sys.argv = args
+      sys.stdout = redirector
+      sys.stderr = redirector
+
+      import main as downloader_main
+
+      if hasattr(downloader_main, "main"):
+        downloader_main.main()
+      else:
+        raise RuntimeError(
+            "main.py 中未找到 main() 函数，请确认仓库入口结构。"
+        )
+      self.log(">>> 任务执行完成。")
+    except SystemExit as e:
+      self.log(f">>> 任务退出 (code: {e.code})")
     except Exception as e:
-      self.root.after(0, self.log, f">>> 运行出错: {e}")
+      import traceback
+
+      self.log(">>> 运行出错:\n" + traceback.format_exc())
     finally:
-      self.root.after(0, self._reset_buttons)
+      sys.argv = old_argv
+      sys.stdout = old_stdout
+      sys.stderr = old_stderr
+      self.root.after(0, self._finish_task)
 
-  def stop_task(self):
-    if self.process and self.process.poll() is None:
-      self.process.terminate()
-      self.log(">>> 已发送停止指令。")
-
-  def _reset_buttons(self):
+  def _finish_task(self):
+    self.running = False
     self.start_btn.config(state="normal")
-    self.stop_btn.config(state="disabled")
 
 
 if __name__ == "__main__":
