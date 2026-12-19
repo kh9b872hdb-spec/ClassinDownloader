@@ -1,0 +1,31 @@
+name: Build Windows EXE
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch: # 允许你在网页上手动点按钮触发打包
+
+jobs:
+  build:
+    runs-on: windows-latest # 使用 GitHub 免费的云端 Windows 电脑
+
+    steps:
+      - name: 1. 拉取仓库代码
+        uses: actions/checkout@v4
+
+      - name: 2. 安装 Python 3.14
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+
+      - name: 3. 安装 PyInstaller 打包工具
+        run: pip install pyinstaller
+
+      - name: 4. 打包 gui.py 为 exe
+        run: pyinstaller --noconsole --onefile --name "ClassinDownloaderGUI" gui.py
+
+      - name: 5. 上传打包好的 exe 文件
+        uses: actions/upload-artifact@v4
+        with:
+          name: ClassinDownloaderGUI-Windows
+          path: dist/ClassinDownloaderGUI.exe
