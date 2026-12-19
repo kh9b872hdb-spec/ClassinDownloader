@@ -1,31 +1,40 @@
-name: Build Windows EXE
+name: Build Standalone Windows EXE
 
 on:
   push:
     branches: [ main ]
-  workflow_dispatch: # 允许你在网页上手动点按钮触发打包
+  workflow_dispatch:
 
 jobs:
   build:
-    runs-on: windows-latest # 使用 GitHub 免费的云端 Windows 电脑
+    runs-on: windows-latest
 
     steps:
-      - name: 1. 拉取仓库代码
+      - name: 1. 拉取代码
         uses: actions/checkout@v4
 
-      - name: 2. 安装 Python 3.14
+      - name: 2. 安装 Python 3.11
         uses: actions/setup-python@v5
         with:
-          python-version: '3.14'
+          python-version: '3.11'
 
-      - name: 3. 安装 PyInstaller 打包工具
-        run: pip install pyinstaller
+      - name: 3. 安装项目依赖与 PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          if exist requirements.txt pip install -r requirements.txt
+          pip install selenium pyinstaller
 
-      - name: 4. 打包 gui.py 为 exe
-        run: pyinstaller --noconsole --onefile --name "ClassinDownloaderGUI" gui.py
+      - name: 4. 打包独立 EXE
+        run: |
+          pyinstaller --noconsole --onefile --clean ^
+            --name "ClassinDownloaderGUI" ^
+            --paths . ^
+            --collect-all selenium ^
+            --hidden-import main ^
+            gui.py
 
-      - name: 5. 上传打包好的 exe 文件
+      - name: 5. 上传产物
         uses: actions/upload-artifact@v4
         with:
-          name: ClassinDownloaderGUI-Windows
+          name: ClassinDownloaderGUI-Standalone
           path: dist/ClassinDownloaderGUI.exe
